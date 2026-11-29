@@ -9,9 +9,11 @@ What is indexed (one row per item, always tagged with the owning object's scope)
 * ``native``     sections and paragraphs of the current revision of Nexus-native documents
   (kept up to date per document by ``reindex_native`` on every native write)
 
-The index is derived data. It is rebuilt automatically whenever the
-underlying tables change (cheap fingerprint check), so callers never see a
-stale index and no write path has to remember to update it.
+The index is derived data. Triggers on the underlying tables mark every changed
+object (``search_dirty``), whichever process wrote it; the next search re-indexes
+just those objects in one transaction, so callers never see a stale index and no
+write path has to remember to update it. Only the first search on a database
+rebuilds everything.
 
 Ranking is a deliberately simple P1 heuristic: the query is split into terms
 (whitespace/punctuation; long CJK runs also yield overlapping bigrams); terms of
@@ -69,35 +71,155 @@ def _fingerprint(conn: sqlite3.Connection) -> str:
     return "|".join(parts)
 
 
-def ensure_index(conn: sqlite3.Connection) -> None:
-    conn.executescript(DDL)
-    fp = _fingerprint(conn)
-    row = conn.execute("SELECT value FROM search_meta WHERE key = 'fingerprint'").fetchone()
-    if row and row[0] == fp:
-        return
-    rebuild(conn)
-    conn.execute("INSERT OR REPLACE INTO search_meta(key, value) VALUES ('fingerprint', ?)", (fp,))
+# Change tracking. Triggers on the indexed tables record the id of every object whose searchable
+# text may have changed, whichever process or code path wrote it (MCP servers, the Obsidian sync,
+# CLI imports). A search then re-indexes just those objects instead of the whole index.
+TRACKING_VERSION = "1"
+_TRACKED = (  # table, object id column, WHEN condition (rows that never reach the index are skipped)
+    ("objects", "object_id", None),
+    ("observations", "object_id", "{r}.dimension != 'relation_evidence'"),
+    ("aspects", "object_id", None),
+    ("entity_aliases", "object_id", None),
+    ("native_documents", "doc_id", None),
+)
+
+
+def _tracking_ddl(conn: sqlite3.Connection) -> str:
+    sql = ["CREATE TABLE IF NOT EXISTS search_dirty (object_id TEXT PRIMARY KEY);"]
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    for table, col, cond in _TRACKED:
+        if table not in tables:
+            continue
+        for event, refs in (("INSERT", ("NEW",)), ("DELETE", ("OLD",)), ("UPDATE", ("OLD", "NEW"))):
+            when = " OR ".join(f"({cond.format(r=r)})" for r in refs) if cond else None
+            marks = " ".join(f"INSERT OR IGNORE INTO search_dirty(object_id) VALUES ({r}.{col});"
+                             for r in refs)
+            sql.append(f"CREATE TRIGGER IF NOT EXISTS trg_search_dirty_{table}_{event.lower()}"
+                       f" AFTER {event} ON {table}" + (f" WHEN {when}" if when else "")
+                       + f" BEGIN {marks} END;")
+    return "\n".join(sql)
+
+
+def _meta(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM search_meta WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def _tracking_ready(conn: sqlite3.Connection) -> bool:
+    try:
+        return _meta(conn, "tracking") == TRACKING_VERSION and _meta(conn, "fingerprint") is not None
+    except sqlite3.OperationalError:        # search_meta does not exist yet
+        return False
+
+
+class _WriteTx:
+    """BEGIN IMMEDIATE ... COMMIT unless the caller already holds a transaction.
+
+    One transaction makes an index update atomic (no other connection ever sees a half-built
+    index) and fast: in autocommit mode every inserted row is its own commit and disk sync."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn, self.own = conn, not conn.in_transaction
+
+    def __enter__(self):
+        if self.own:
+            self.conn.execute("BEGIN IMMEDIATE")
+        return self.conn
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.own:
+            self.conn.execute("COMMIT" if exc_type is None else "ROLLBACK")
+        return False
+
+
+def _setup(conn: sqlite3.Connection) -> None:
+    # executescript commits an open transaction, so it runs only when something is missing
+    if not _tracking_ready(conn) or not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'search_dirty'").fetchone():
+        conn.executescript(DDL + _tracking_ddl(conn))
+
+
+def ensure_index(conn: sqlite3.Connection) -> int:
+    """Bring the index up to date; returns the number of objects re-indexed (-1 = full rebuild).
+
+    The first call on a database (or after ``search_meta.fingerprint`` is deleted, which forces
+    it) rebuilds everything once; after that only objects the triggers marked are re-indexed."""
+    _setup(conn)
+    if _tracking_ready(conn) and not conn.execute("SELECT 1 FROM search_dirty LIMIT 1").fetchone():
+        return 0                                  # nothing changed: no write lock taken
+    with _WriteTx(conn):
+        if not _tracking_ready(conn):
+            _rebuild_rows(conn)
+            conn.execute("DELETE FROM search_dirty")
+            n = -1
+        else:
+            dirty = [r[0] for r in conn.execute("SELECT object_id FROM search_dirty").fetchall()]
+            for oid in dirty:
+                _reindex_whole(conn, oid)
+            conn.execute("DELETE FROM search_dirty")  # we hold the write lock: nothing new arrived
+            n = len(dirty)
+        _mark_fresh(conn)
+    return n
 
 
 def rebuild(conn: sqlite3.Connection) -> int:
-    conn.executescript(DDL)
+    """Rebuild the whole index from scratch, in one transaction."""
+    _setup(conn)
+    with _WriteTx(conn):
+        n = _rebuild_rows(conn)
+        conn.execute("DELETE FROM search_dirty")
+        _mark_fresh(conn)
+    return n
+
+
+def _mark_fresh(conn: sqlite3.Connection) -> None:
+    conn.executemany("INSERT OR REPLACE INTO search_meta(key, value) VALUES (?, ?)",
+                     [("fingerprint", _fingerprint(conn)), ("tracking", TRACKING_VERSION)])
+
+
+def _disputed(conn: sqlite3.Connection, object_id: str | None = None) -> None:
+    # entities the owner rejected keep their id (history) but stay out of search
+    conn.execute("DELETE FROM search_index WHERE object_id IN (SELECT object_id FROM aspects"
+                 " WHERE name = 'entity' AND is_current = 1 AND verification = 'DISPUTED'"
+                 + (" AND object_id = ?" if object_id else "") + ")",
+                 (object_id,) if object_id else ())
+
+
+def _has_native(conn: sqlite3.Connection) -> bool:
+    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'native_documents'").fetchone())
+
+
+def _rebuild_rows(conn: sqlite3.Connection) -> int:
     conn.execute("DELETE FROM search_index")
     rows: list[tuple] = []
-    for o in conn.execute("SELECT object_id, type, display_name, scope FROM objects"):
+    for o in conn.execute("SELECT object_id, type, display_name, scope FROM objects").fetchall():
         rows.append(_object_row(conn, o))
     rows += _observation_rows(conn, None)
     rows += _aspect_rows(conn, None)
     conn.executemany("INSERT INTO search_index(body, kind, item_id, object_id, scope,"
                      " source_ref_id, anchor) VALUES (?,?,?,?,?,?,?)", rows)
-    # entities the owner rejected keep their id (history) but stay out of search
-    conn.execute("DELETE FROM search_index WHERE object_id IN (SELECT object_id FROM aspects"
-                 " WHERE name = 'entity' AND is_current = 1 AND verification = 'DISPUTED')")
-    has_native = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'native_documents'").fetchone()
+    _disputed(conn)
     extra = 0
-    if has_native:
+    if _has_native(conn):
         for (doc_id,) in conn.execute("SELECT doc_id FROM native_documents").fetchall():
             extra += reindex_native(conn, doc_id)
     return len(rows) + extra
+
+
+def _reindex_whole(conn: sqlite3.Connection, object_id: str) -> None:
+    """All of one object's rows, built exactly as a full rebuild builds them."""
+    conn.execute("DELETE FROM search_index WHERE object_id = ?", (object_id,))
+    o = conn.execute("SELECT object_id, type, display_name, scope FROM objects WHERE object_id = ?",
+                     (object_id,)).fetchone()
+    if o is None:
+        return
+    rows = [_object_row(conn, o)] + _observation_rows(conn, object_id) + _aspect_rows(conn, object_id)
+    conn.executemany("INSERT INTO search_index(body, kind, item_id, object_id, scope,"
+                     " source_ref_id, anchor) VALUES (?,?,?,?,?,?,?)", rows)
+    _disputed(conn, object_id)
+    if _has_native(conn) and conn.execute("SELECT 1 FROM native_documents WHERE doc_id = ?",
+                                          (object_id,)).fetchone():
+        reindex_native(conn, object_id)
 
 
 def _object_row(conn: sqlite3.Connection, o) -> tuple:
